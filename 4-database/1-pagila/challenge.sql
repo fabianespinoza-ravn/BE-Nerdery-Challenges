@@ -10,6 +10,14 @@
 
 
 -- your query here
+SELECT
+    INITCAP(c.name) AS category,
+    COUNT(fc.film_id) AS film_count
+FROM category AS c
+LEFT JOIN film_category AS fc
+    ON c.category_id = fc.category_id
+GROUP BY c.name
+ORDER BY category ASC;
 
 
  /*
@@ -22,6 +30,19 @@
  */
 
  -- your query here
+SELECT
+    INITCAP(c.first_name) AS first_name,
+    INITCAP(c.last_name) AS last_name,
+    SUM(p.amount) AS total_spent
+FROM payment AS p
+JOIN customer AS c
+    ON p.customer_id = c.customer_id
+GROUP BY
+    c.customer_id,
+    c.first_name,
+    c.last_name
+ORDER BY total_spent DESC
+LIMIT 5;
 
 
 
@@ -37,6 +58,15 @@
 
 
 -- your query here
+SELECT DISTINCT
+    INITCAP(f.title) AS title
+FROM rental AS r
+JOIN inventory AS i
+    ON r.inventory_id = i.inventory_id
+JOIN film AS f
+    ON i.film_id = f.film_id
+WHERE r.rental_date >= CURRENT_DATE - INTERVAL '10 years'
+ORDER BY title ASC;
 
 
 /*
@@ -49,7 +79,16 @@
 
 
 -- your query here
-
+SELECT
+    INITCAP(f.title) AS title,
+    i.inventory_id AS inventory_id
+FROM film AS f
+JOIN inventory AS i
+    ON f.film_id = i.film_id
+LEFT JOIN rental AS r
+    ON i.inventory_id = r.inventory_id
+WHERE r.rental_id IS NULL
+ORDER BY title ASC;
 
 
 
@@ -64,6 +103,24 @@
 
 
 -- your query here
+WITH film_rentals AS (
+    SELECT
+        INITCAP(f.title) AS title,
+        COUNT(r.rental_id) AS rental_count
+    FROM film AS f
+    LEFT JOIN inventory AS i
+        ON f.film_id = i.film_id
+    LEFT JOIN rental AS r
+        ON i.inventory_id = r.inventory_id
+    GROUP BY f.film_id, f.title
+)
+SELECT *
+FROM film_rentals AS fr
+WHERE fr.rental_count > (
+    SELECT AVG(rental_count)
+    FROM film_rentals
+)
+ORDER BY title ASC;
 
 /*
     Challenge 6.
@@ -76,6 +133,20 @@
 */
 
 -- your query here
+SELECT 
+    INITCAP(c.first_name) AS first_name, 
+    INITCAP(c.last_name) AS last_name, 
+    MIN(r.rental_date)::date AS first_rental, 
+    MAX(r.rental_date)::date AS last_rental, 
+    EXTRACT(DAY FROM MAX(r.rental_date) - MIN(r.rental_date)) AS rental_span_days 
+FROM customer AS c 
+LEFT JOIN rental AS r 
+    ON c.customer_id = r.customer_id 
+GROUP BY 
+    c.customer_id, 
+    c.first_name, 
+    c.last_name 
+ORDER BY rental_span_days DESC;
 
 /*
     Challenge 7.
@@ -86,7 +157,46 @@
 
 
 -- your query here
-
+WITH customer_genres AS (
+    SELECT 
+        c.customer_id,
+        INITCAP(c.first_name) AS first_name, 
+        INITCAP(c.last_name) AS last_name,
+        COALESCE(
+            ARRAY_AGG(DISTINCT fl.category)
+                FILTER (WHERE fl.category IS NOT NULL),
+            '{}'::text[]
+        ) AS genres
+    FROM customer AS c
+    LEFT JOIN rental AS r
+        ON c.customer_id = r.customer_id
+    LEFT JOIN inventory AS i
+        ON r.inventory_id = i.inventory_id
+    LEFT JOIN film AS f
+        ON i.film_id = f.film_id
+    LEFT JOIN film_list AS fl
+        ON f.film_id = fl.fid
+    GROUP BY
+        c.customer_id,
+        c.first_name,
+        c.last_name
+),
+film_genres AS (
+    SELECT 
+        ARRAY_AGG(DISTINCT fl.category) AS total
+    FROM film_list AS fl
+)
+SELECT
+    cg.first_name,
+    cg.last_name
+FROM customer_genres AS cg
+WHERE NOT (
+    cg.genres @> (
+        SELECT total
+        FROM film_genres
+    )
+)
+ORDER BY cg.last_name ASC;
 
 /*
     Challenge 8.
@@ -110,6 +220,54 @@
 */
 
 -- your work here
+CREATE MATERIALIZED VIEW revenue_by_category AS
+SELECT
+    INITCAP(c.name) AS category,
+    SUM(p.amount) AS total_revenue
+FROM category AS c
+JOIN film_category AS fc
+    ON c.category_id = fc.category_id
+JOIN film AS f
+    ON fc.film_id = f.film_id
+JOIN inventory AS i
+    ON f.film_id = i.film_id
+JOIN rental AS r
+    ON i.inventory_id = r.inventory_id
+JOIN payment AS p
+    ON r.rental_id = p.rental_id
+GROUP BY
+    c.category_id,
+    c.name;
+
+-- All categories and their total revenue
+SELECT *
+FROM revenue_by_category
+ORDER BY total_revenue DESC;
+
+-- Top 3 categories by revenue
+SELECT *
+FROM revenue_by_category
+ORDER BY total_revenue DESC
+LIMIT 3;
+
+-- Refresh the materialized view manually
+REFRESH MATERIALIZED VIEW revenue_by_category;
+
+/*
+Questions:
+
+1. When would you prefer a materialized view over a regular view?
+
+A materialized view is preferable when the query is expensive
+and the data does not need to be updated in real time, since the
+query results are stored and can be retrieved faster.
+
+2. How often should it be refreshed?
+
+It depends on how frequently the underlying data changes and how
+fresh the results need to be. It can be refreshed periodically,
+after important data updates, or before generating reports.
+*/
 
 
 
