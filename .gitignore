@@ -1,1 +1,14 @@
 node_modules/
+
+# Todo el material de trabajo en Markdown se queda en local: notas, decisiones,
+# manuales de defensa, revisiones y borradores. Al repositorio solo suben los
+# entregables y el codigo -- ERD.dbml, ERD.png, openapi.yaml, fuentes.
+*.md
+
+# Excepcion: la documentacion propia del repositorio, que ya esta versionada.
+!README.md
+!CLAUDE.md
+
+# Carpetas de trabajo del ERD de la semana 1.
+4-database/3-tshirt-store-erd/revisiones/
+4-database/3-tshirt-store-erd/historico/
