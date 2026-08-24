@@ -1,0 +1,457 @@
+// T-Shirt Store API — ERD Semana 1
+// PostgreSQL. Todos los UUID se generan como UUIDv7 en Prisma, no mediante un default SQL.
+// Los campos *_at usan timestamptz y los importes son INTEGER en la unidad mínima de la moneda.
+//
+// CONVENCIÓN DE ÍNDICES ÚNICOS PARCIALES: DBML no sabe expresar un índice parcial, así que
+// los seis únicos parciales del modelo se declaran aquí como índice normal, con el prefijo
+// uq_ y el sufijo _partial en el nombre, y su predicado escrito en el Note de la tabla.
+// Ninguno lleva [unique]: marcarlos así dibujaría en dbdiagram una unicidad total que el
+// modelo no tiene — el caso de User(email), donde el borrado lógico libera el correo.
+
+Enum user_role {
+  MANAGER
+  CLIENT
+  DELIVERY
+}
+
+Enum user_state {
+  GUEST
+  ACTIVE
+}
+
+Enum cart_status {
+  ACTIVE
+  CHECKED_OUT
+}
+
+Enum order_status {
+  PENDING
+  PAID
+  PROCESSING
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  FAILED
+}
+
+Enum payment_status {
+  PENDING
+  SUCCEEDED
+  FAILED
+}
+
+Enum payment_method {
+  PAYMENT_INTENT
+  PAYMENT_LINK
+}
+
+Enum discount_type {
+  PERCENTAGE
+  FIXED_AMOUNT
+}
+
+Enum notification_status {
+  PENDING
+  SENT
+  FAILED
+}
+
+Enum size {
+  XS
+  S
+  M
+  L
+  XL
+  XXL
+}
+
+Enum color {
+  BLACK
+  WHITE
+  RED
+  BLUE
+  GREEN
+  YELLOW
+  GRAY
+  NAVY
+}
+
+TableGroup identity_and_access {
+  users
+  refresh_tokens
+  password_reset_tokens
+  email_verification_tokens
+}
+
+TableGroup catalog {
+  categories
+  product_categories
+  products
+  skus
+  product_images
+}
+
+TableGroup cart_and_interaction {
+  carts
+  cart_items
+  product_likes
+}
+
+TableGroup orders_and_payments {
+  orders
+  order_items
+  payments
+  payment_links
+  webhook_events
+  order_status_history
+}
+
+TableGroup promotions_and_notifications {
+  promo_codes
+  promo_code_redemptions
+  stock_notifications
+}
+
+Table users {
+  id uuid [pk, not null]
+  email varchar [not null]
+  password_hash varchar
+  role user_role [not null, default: 'CLIENT']
+  state user_state [not null, default: 'ACTIVE']
+  email_verified_at timestamptz
+  deleted_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  Note: 'PARTIAL UNIQUE: uq_users_email_live_partial is UNIQUE (email) WHERE deleted_at IS NULL - a deleted account frees its email for reuse, so the unique is not total. Sign-in and account lookup require ACTIVE, email_verified_at IS NOT NULL, and deleted_at IS NULL - three separate guards, deliberately not merged. CHECK (password_hash IS NOT NULL OR email_verified_at IS NULL): a verified account always has a credential, which makes the orphan row ACTIVE + verified + passwordless unrepresentable. CHECK (state = ACTIVE OR email_verified_at IS NULL): a GUEST is never verified, because confirming is precisely what promotes it.'
+
+  Indexes {
+    (email) [name: 'uq_users_email_live_partial']
+  }
+}
+
+Table refresh_tokens {
+  id uuid [pk, not null]
+  user_id uuid [not null]
+  token_hash varchar [not null, unique]
+  family_id uuid [not null]
+  expires_at timestamptz [not null]
+  revoked_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+
+  Note: 'family_id is a GROUPING KEY, not a foreign key: it is an independent UUID minted at sign-in, not the id of the first token in the chain. That is why it has no Ref despite the _id suffix. The alternative - pointing it at the root token - would make it a self-referencing FK, and ON DELETE RESTRICT would then block purging an expired root while descendants survive, turning routine token cleanup into ordered family deletion for no gain. Rotating refresh token with reuse detection. Detection lives in token_hash + revoked_at: a revoked row is kept, so replaying it is recognisable. On replay the whole family is revoked, which is why family_id stays and now has its own index. The explicit successor column was retired: neither detection nor revocation reads it.'
+  Indexes {
+    (user_id) [name: 'idx_refresh_tokens_user_id']
+    (family_id) [name: 'idx_refresh_tokens_family_id']
+  }
+}
+
+Table password_reset_tokens {
+  id uuid [pk, not null]
+  user_id uuid [not null]
+  token_hash varchar [not null, unique]
+  expires_at timestamptz [not null]
+  consumed_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+  Indexes { (user_id) [name: 'idx_password_reset_tokens_user_id'] }
+}
+
+Table email_verification_tokens {
+  id uuid [pk, not null]
+  user_id uuid [not null]
+  token_hash varchar [not null, unique]
+  pending_password_hash varchar
+  expires_at timestamptz [not null]
+  consumed_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+
+  Note: 'PARTIAL UNIQUE: uq_email_verification_tokens_live_partial is UNIQUE (user_id) WHERE consumed_at IS NULL - at most one live token per user, so a new sign-up invalidates the previous one and the account goes to whoever controls the mailbox and registered most recently. pending_password_hash holds the credential until confirmation: it moves to users.password_hash in the same transaction that sets email_verified_at and state, and is nulled on consume. Writing the password straight to users would let an attacker plant a credential on a GUEST row that the victim then activates by clicking the verification link.'
+
+  Indexes { (user_id) [name: 'uq_email_verification_tokens_live_partial'] }
+}
+
+Table categories {
+  id uuid [pk, not null]
+  name varchar [not null, unique]
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+}
+
+Table products {
+  id uuid [pk, not null]
+  name varchar [not null]
+  description text [not null]
+  is_active boolean [not null, default: true]
+  deleted_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  Note: 'Delete is logical: deleted_at is set by a manager. No physical deletion because order history references the product through SKU and snapshots.'
+  Indexes { (created_at, id) [name: 'idx_products_created_at_id'] }
+}
+
+Table product_categories {
+  id uuid [pk, not null]
+  product_id uuid [not null]
+  category_id uuid [not null]
+  created_at timestamptz [not null, default: `now()`]
+  Indexes {
+    (product_id, category_id) [unique, name: 'uq_product_categories_product_category']
+    (category_id, product_id) [name: 'idx_product_categories_category_product']
+  }
+}
+
+Table product_images {
+  id uuid [pk, not null]
+  product_id uuid [not null]
+  s3_key varchar [not null]
+  created_at timestamptz [not null, default: `now()`]
+
+  Note: 'A service rule requires an image before a product is exposed. The cover image is ORDER BY id LIMIT 1: with UUIDv7 the id encodes creation time, so it is deterministic and in practice upload order - and unlike created_at it breaks ties when several images are inserted in one transaction. No feature asks the manager to choose a cover; F8 only needs one image picked without ambiguity.'
+  Indexes {
+    (product_id) [name: 'idx_product_images_product_id']
+    (id, product_id) [unique, name: 'uq_product_images_id_product']
+  }
+}
+
+Table skus {
+  id uuid [pk, not null]
+  product_id uuid [not null]
+  image_id uuid
+  size size [not null]
+  color color [not null]
+  price integer [not null]
+  stock integer [not null, default: 0]
+  reserved integer [not null, default: 0]
+  restock_cycle integer [not null, default: 0]
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  Note: 'CHECK price > 0, stock >= 0, reserved >= 0, reserved <= stock, restock_cycle >= 0. stock is what physically exists and only moves when a payment settles; reserved is the atomic hold taken by a cart checkout; availability is stock - reserved, read from this single row. A manager lowering stock must guard with WHERE :new >= reserved. The composite FK (image_id, product_id) prevents a SKU from selecting an image belonging to another product. image_id may be NULL.'
+  Indexes {
+    (product_id, size, color) [unique, name: 'uq_skus_product_size_color']
+    (product_id) [name: 'idx_skus_product_id']
+  }
+}
+
+Table carts {
+  id uuid [pk, not null]
+  user_id uuid [not null]
+  status cart_status [not null, default: 'ACTIVE']
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  Note: 'PARTIAL UNIQUE: uq_carts_user_active_partial is UNIQUE (user_id) WHERE status = ACTIVE — exactly one active cart per user. Converted carts remain as CHECKED_OUT history.'
+  Indexes { (user_id) [name: 'uq_carts_user_active_partial'] }
+}
+
+Table cart_items {
+  id uuid [pk, not null]
+  cart_id uuid [not null]
+  sku_id uuid [not null]
+  quantity integer [not null]
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  Note: 'CHECK quantity > 0.'
+  Indexes {
+    (cart_id, sku_id) [unique, name: 'uq_cart_items_cart_sku']
+    (sku_id) [name: 'idx_cart_items_sku_id']
+  }
+}
+
+Table product_likes {
+  id uuid [pk, not null]
+  user_id uuid [not null]
+  product_id uuid [not null]
+  created_at timestamptz [not null, default: `now()`]
+
+  Indexes {
+    (user_id, product_id) [unique, name: 'uq_product_likes_user_product']
+    (product_id) [name: 'idx_product_likes_product_id']
+  }
+}
+
+Table orders {
+  id uuid [pk, not null]
+  user_id uuid [not null]
+  status order_status [not null, default: 'PENDING']
+  expires_at timestamptz
+  subtotal integer [not null]
+  order_discount_amount integer [not null, default: 0]
+  total integer [not null]
+  recipient_name varchar [not null]
+  line1 varchar [not null]
+  line2 varchar
+  city varchar [not null]
+  region varchar
+  postal_code varchar [not null]
+  delivered_by_id uuid
+  delivered_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  Note: 'CHECK total = subtotal - order_discount_amount. subtotal and the discount are non-negative. All orders start PENDING; status is written transactionally with order_status_history. expires_at is the deadline of the stock hold taken at cart checkout, stamped on the row so a config change cannot move the deadline of an order already created; it is NULL for Payment Link orders, which are born already settled and never expire. The sweep index is partial: (expires_at) WHERE status = PENDING. PostgreSQL history index is (user_id, created_at DESC, id DESC); DBML cannot encode index sort direction. The destination columns are a write-once snapshot captured per order - nothing updates them after INSERT - and they are NOT NULL, so a Payment Link created without shipping_address_collection would fail this INSERT after the customer has already paid: keeping that setting on is a declared service rule. Single market, so no country column, for the same reason there is no currency column. CHECK ((delivered_by_id IS NULL) = (delivered_at IS NULL)): the two columns record one fact and must move together, so "delivered by someone with no date" is unrepresentable - the same failure mode the fourth round removed from the retired assignment entity. delivered_by_id and delivered_at are written when the order is marked DELIVERED, not when it is assigned: nothing assigns. A delivery person takes any SHIPPED order and the conditional UPDATE closes the race.'
+  Indexes {
+    (user_id, created_at, id) [name: 'idx_orders_user_created_id']
+    (status) [name: 'idx_orders_status']
+    (expires_at) [name: 'idx_orders_pending_expires_partial']
+    (delivered_by_id) [name: 'idx_orders_delivered_by']
+  }
+}
+
+Table order_items {
+  id uuid [pk, not null]
+  order_id uuid [not null]
+  sku_id uuid [not null]
+  product_name varchar [not null]
+  unit_price integer [not null]
+  quantity integer [not null]
+  created_at timestamptz [not null, default: `now()`]
+
+  Note: 'product_name and unit_price are immutable write-once snapshots. CHECK quantity > 0 and unit_price >= 0.'
+  Indexes {
+    (order_id) [name: 'idx_order_items_order_id']
+    (sku_id) [name: 'idx_order_items_sku_id']
+  }
+}
+
+Table payments {
+  id uuid [pk, not null]
+  order_id uuid [not null]
+  method payment_method [not null]
+  status payment_status [not null, default: 'PENDING']
+  amount integer [not null]
+  stripe_payment_intent_id varchar
+  stripe_checkout_session_id varchar
+  stripe_refund_id varchar
+  refunded_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  Note: 'A refund does not change SUCCEEDED to another state. PARTIAL UNIQUE: uq_payments_order_succeeded_partial is UNIQUE (order_id) WHERE status = SUCCEEDED, one settled payment per order; stripe_checkout_session_id needs no partial index: in PostgreSQL a total unique already admits multiple NULLs.'
+  Indexes {
+    (stripe_payment_intent_id) [unique, name: 'uq_payments_stripe_payment_intent_id']
+    (stripe_checkout_session_id) [unique, name: 'uq_payments_stripe_checkout_session_id']
+    (order_id) [name: 'uq_payments_order_succeeded_partial']
+  }
+}
+
+Table payment_links {
+  id uuid [pk, not null]
+  sku_id uuid [not null]
+  stripe_payment_link_id varchar [not null, unique]
+  url varchar [not null]
+  unit_price_at_creation integer [not null]
+  is_active boolean [not null, default: true]
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  Note: 'PARTIAL UNIQUE: uq_payment_links_sku_active_partial is UNIQUE (sku_id) WHERE is_active - at most one live link per SKU, which also makes lazy get-or-create safe under concurrency and caps abuse of the endpoint at one link per SKU. Reusable link for exactly one SKU and exactly one unit: F7A asks for quick single-product purchases, adjustable_quantity stays disabled, and no quantity is stored because it is always 1. CHECK unit_price_at_creation > 0 - and that column is what is honoured when a payment arrives through a link already deactivated, because the webhook never rejects. A Payment Link price cannot be changed in place (the update endpoint accepts only id, quantity and adjustable_quantity on line_items), so a price change deactivates the link in Stripe first, then creates a new Price and Link with a new URL, and sets inactive_message on the old one. The Stripe Price id is deliberately NOT stored: no flow reads it - deactivation uses stripe_payment_link_id, the replacement Price does not need the old one, and the webhook honours unit_price_at_creation - and it is one API call away from the link id if an investigation ever needs it. sku_id also travels in the Stripe metadata, which is copied to the checkout session, so the webhook can resolve the sale even if this row was never written.'
+  Indexes { (sku_id) [name: 'uq_payment_links_sku_active_partial'] }
+}
+
+Table webhook_events {
+  id uuid [pk, not null]
+  stripe_event_id varchar [not null, unique]
+  event_type varchar [not null]
+  payload jsonb [not null]
+  processed_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+
+  Note: 'DELIBERATELY UNRELATED: this is the only table in the model with no foreign key, and it cannot have one. An event arrives BEFORE the rows it will create exist - in the Payment Link flow the order is born inside this very webhook - so there is no order_id to point at when the row is inserted. Correlation is by value, not by reference: stripe_event_id for idempotency, and payments.stripe_checkout_session_id for the deferred payment. Inbound Stripe webhook replay protection is established by stripe_event_id, which is what the week 3-4 document asks for. payload is kept for a different reason - reprocessing events past Stripe event retention, which is the one thing the provider cannot give back - and it carries two obligations declared in section 8: a retention policy that purges processed rows, because a perpetual archive of customer data is not defensible, and redaction of the personal fields that arrive inside customer_details and shipping_details.'
+}
+
+Table order_status_history {
+  id uuid [pk, not null]
+  order_id uuid [not null]
+  status order_status [not null]
+  sequence integer [not null]
+  created_at timestamptz [not null, default: `now()`]
+
+  Note: 'sequence, not created_at, supplies the total order because multiple transitions in one PostgreSQL transaction share a timestamp.'
+  Indexes { (order_id, sequence) [unique, name: 'uq_order_status_history_order_sequence'] }
+}
+
+Table promo_codes {
+  id uuid [pk, not null]
+  code varchar [not null]
+  type discount_type [not null]
+  discount_value integer [not null]
+  minimum_purchase_amount integer
+  usage_limit integer [not null]
+  usage_count integer [not null, default: 0]
+  expires_at timestamptz [not null]
+  is_active boolean [not null, default: true]
+  deleted_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  Note: 'PARTIAL UNIQUE: uq_promo_codes_code_live_partial is UNIQUE (code) WHERE deleted_at IS NULL - a deleted coupon frees its code for reuse. CHECK discount_value > 0, discount_value <= 100 when type = PERCENTAGE, usage_count <= usage_limit, usage_limit >= 0, minimum_purchase_amount >= 0 when set, and expires_at > created_at. usage_count is an atomic, intentionally redundant counter.'
+  Indexes {
+    (code) [name: 'uq_promo_codes_code_live_partial']
+  }
+}
+
+Table promo_code_redemptions {
+  id uuid [pk, not null]
+  order_id uuid [not null]
+  promo_code_id uuid [not null]
+  code_snapshot varchar [not null]
+  discount_applied integer [not null]
+  created_at timestamptz [not null, default: `now()`]
+
+  Note: 'One redemption per order. code_snapshot and discount_applied are immutable historical facts. The discount class was retired with shipping: F13 grants the coupon six attributes - code, type, value, expiration, usage limit and minimum purchase - and none of them is a scope, which is the same argument that already discarded product-level discounts. The composite FK went with it, and so did its BCNF violation.'
+  Indexes {
+    (order_id) [unique, name: 'uq_promo_code_redemptions_order']
+    (promo_code_id) [name: 'idx_promo_code_redemptions_promo_code_id']
+  }
+}
+
+Table stock_notifications {
+  id uuid [pk, not null]
+  user_id uuid [not null]
+  sku_id uuid [not null]
+  restock_cycle integer [not null]
+  status notification_status [not null, default: 'PENDING']
+  sent_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  Note: 'Exactly one notification per user, SKU, and restock cycle. sent_at distinguishes completed delivery from a queued notification, and CHECK ((sent_at IS NOT NULL) = (status = SENT)) ties the pair so the contradictory row is unrepresentable.'
+  Indexes { (user_id, sku_id, restock_cycle) [unique, name: 'uq_stock_notifications_user_sku_cycle'] }
+}
+
+// Identity and access
+Ref: users.id < refresh_tokens.user_id
+Ref: users.id < password_reset_tokens.user_id
+Ref: users.id < email_verification_tokens.user_id
+
+// Catalog
+Ref: products.id < product_categories.product_id
+Ref: categories.id < product_categories.category_id
+Ref: products.id < product_images.product_id
+Ref: products.id < skus.product_id
+Ref: product_images.(id, product_id) < skus.(image_id, product_id)
+
+// Cart and interaction
+Ref: users.id < carts.user_id
+Ref: carts.id < cart_items.cart_id
+Ref: skus.id < cart_items.sku_id
+Ref: users.id < product_likes.user_id
+Ref: products.id < product_likes.product_id
+
+// Orders and delivery
+Ref: users.id < orders.user_id
+Ref: users.id < orders.delivered_by_id
+Ref: orders.id < order_items.order_id
+Ref: skus.id < order_items.sku_id
+Ref: orders.id < payments.order_id
+Ref: skus.id < payment_links.sku_id
+Ref: orders.id < order_status_history.order_id
+
+// Promotions and notifications
+Ref: orders.id < promo_code_redemptions.order_id
+Ref: promo_codes.id < promo_code_redemptions.promo_code_id
+Ref: users.id < stock_notifications.user_id
+Ref: skus.id < stock_notifications.sku_id
